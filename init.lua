@@ -129,7 +129,9 @@ local state = {
     f6Locked = false,     -- F6 按键锁（防止重复触发）
     clipboardHistory = {},-- 剪贴板历史记录
     clipboardChooser = nil,-- 剪贴板选择器实例
-    windowLayout = 1      -- 窗口布局状态：1=左半屏, 2=右半屏, 3=全屏, 4=居中
+    windowLayout = 1,     -- 窗口布局状态：1=左半屏, 2=右半屏, 3=全屏, 4=居中
+    screenDidSleep = false,-- 屏幕是否已休眠（用于区分熄屏和锁屏）
+    lockTimer = nil       -- 锁屏延迟定时器
 }
 
 -- ============================================================================
@@ -255,42 +257,126 @@ end
 -- 创建屏幕锁定/解锁事件监听器
 -- 使用全局变量 _G 存储，防止被垃圾回收
 -- 注意：只在真正锁屏（需要输入密码）时断网，屏幕节能熄屏不触发
+-- 使用延迟判断机制，区分"单纯熄屏"和"熄屏+锁屏"
 _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
-    log.i(string.format("=== SCREEN EVENT: %d ===", event))
+    -- 详细的事件日志，用于调试
+    local eventNames = {
+        [hs.caffeinate.watcher.screensDidSleep] = "screensDidSleep",
+        [hs.caffeinate.watcher.screensDidWake] = "screensDidWake",
+        [hs.caffeinate.watcher.screensDidLock] = "screensDidLock",
+        [hs.caffeinate.watcher.screensDidUnlock] = "screensDidUnlock",
+        [hs.caffeinate.watcher.systemDidWake] = "systemDidWake",
+        [hs.caffeinate.watcher.systemWillSleep] = "systemWillSleep",
+        [hs.caffeinate.watcher.systemWillPowerOff] = "systemWillPowerOff"
+    }
     
-    if event == hs.caffeinate.watcher.screensDidLock then
+    local eventName = eventNames[event] or "UNKNOWN"
+    log.i(string.format("=== SCREEN EVENT: %d (%s) ===", event, eventName))
+    
+    if event == hs.caffeinate.watcher.screensDidSleep then
+        -- 屏幕休眠事件（节能熄屏）
+        log.i(">>> SCREEN SLEEP DETECTED <<<")
+        state.screenDidSleep = true
+        
+        -- 取消之前的锁屏定时器（如果存在）
+        if state.lockTimer then
+            log.i("Cancelling previous lock timer")
+            state.lockTimer:stop()
+            state.lockTimer = nil
+        end
+        
+        -- 不立即断网，等待 0.1 秒看是否会触发锁屏事件
+        -- 如果 0.1 秒内触发了锁屏事件，说明是"熄屏+锁屏"组合，不断网
+        -- 如果 0.1 秒内没有锁屏事件，说明是单纯熄屏，也不断网
+        log.i("Starting 0.1s timer to check for lock event...")
+        state.lockTimer = hs.timer.doAfter(0.1, function()
+            log.i("Timer expired - checking state...")
+            if state.screenDidSleep then
+                log.i(">>> CONFIRMED: Screen sleep only (No lock) - No Disconnect <<<")
+                hs.alert.show("Screen Sleep - No Disconnect")
+                state.screenDidSleep = false
+            end
+        end)
+        
+    elseif event == hs.caffeinate.watcher.screensDidLock then
         -- 屏幕锁定事件（需要输入密码的锁屏）
-        log.i(">>> LOCK DETECTED (Password Required) <<<")
-        hs.alert.show("LOCK - Disconnecting...")
-        disconnectAll()
+        log.i(">>> LOCK DETECTED <<<")
+        
+        -- 检查是否是从熄屏状态进入锁屏（0.1秒内）
+        if state.screenDidSleep then
+            -- 熄屏+锁屏组合，不断网
+            log.i(">>> LOCK after SLEEP (within 0.1s) - System auto-lock - No Disconnect <<<")
+            hs.alert.show("Auto Lock - No Disconnect")
+            
+            -- 取消定时器
+            if state.lockTimer then
+                state.lockTimer:stop()
+                state.lockTimer = nil
+            end
+            
+            -- 重置状态
+            state.screenDidSleep = false
+        else
+            -- 单独的锁屏事件（Cmd+Ctrl+Q），执行断网
+            log.i(">>> DIRECT LOCK (Cmd+Ctrl+Q) - Disconnecting <<<")
+            
+            -- 取消定时器
+            if state.lockTimer then
+                state.lockTimer:stop()
+                state.lockTimer = nil
+            end
+            
+            -- 执行断网操作
+            hs.alert.show("LOCK - Disconnecting...")
+            disconnectAll()
+        end
+        
+    elseif event == hs.caffeinate.watcher.screensDidWake then
+        -- 屏幕唤醒事件（从节能熄屏恢复）
+        log.i(">>> SCREEN WAKE DETECTED <<<")
+        
+        -- 取消锁屏定时器
+        if state.lockTimer then
+            log.i("Cancelling lock timer on wake")
+            state.lockTimer:stop()
+            state.lockTimer = nil
+        end
+        
+        -- 重置熄屏状态
+        state.screenDidSleep = false
+        
+        -- 不执行恢复网络操作（只有解锁才恢复）
+        log.i(">>> Screen wake only (No network restore) <<<")
         
     elseif event == hs.caffeinate.watcher.screensDidUnlock then
         -- 屏幕解锁事件
         log.i(">>> UNLOCK DETECTED <<<")
-        hs.alert.show("UNLOCK - Restoring...")
+        
+        -- 重置所有状态
+        state.screenDidSleep = false
+        if state.lockTimer then
+            log.i("Cancelling lock timer on unlock")
+            state.lockTimer:stop()
+            state.lockTimer = nil
+        end
         
         -- 取消之前的恢复定时器（如果存在）
         if state.unlockTimer then
             state.unlockTimer:stop()
         end
+        
         -- 延迟恢复网络，避免系统刚解锁时不稳定
+        hs.alert.show("UNLOCK - Restoring...")
         state.unlockTimer = hs.timer.doAfter(RESTORE_DELAY_SEC, restoreAll)
-        
-    elseif event == hs.caffeinate.watcher.screensDidSleep then
-        -- 屏幕休眠事件（节能熄屏，不需要密码）
-        log.i(">>> SCREEN SLEEP DETECTED (No Action) <<<")
-        -- 不执行断网操作
-        
-    elseif event == hs.caffeinate.watcher.screensDidWake then
-        -- 屏幕唤醒事件（从节能熄屏恢复）
-        log.i(">>> SCREEN WAKE DETECTED (No Action) <<<")
-        -- 不执行恢复网络操作
+    else
+        -- 其他事件
+        log.i(string.format(">>> OTHER EVENT: %d (%s) <<<", event, eventName))
     end
 end)
 
 log.i("Starting lock watcher...")
 _G.lockWatcher:start()
-log.i("Lock watcher started successfully (Only triggers on password-required lock)")
+log.i("Lock watcher started successfully (Smart detection: direct lock only)")
 
 -- ============================================================================
 -- F1 快捷键：开关 Clash Verge
