@@ -86,7 +86,8 @@ networksetup -listallhardwareports
 
 【作者信息】
 创建日期：2026-01-02
-版本：1.0
+最后更新：2026-01-24
+版本：1.3.4
 适用系统：macOS
 
 ================================================================================
@@ -114,7 +115,6 @@ local CHROME_APP_NAME = "Google Chrome"  -- Chrome 应用名称
 -- 新增功能配置
 local KIRO_APP_NAME = "Kiro"                  -- Kiro 应用名称
 local TERMINAL_APP_NAME = "iTerm"             -- 终端应用名称（iTerm 或 Terminal）
-local CUSTOM_APP_NAME = "Postman"             -- F6 自定义应用（可修改）
 local CLIPBOARD_SIZE = 20                     -- 剪贴板历史保存数量
 
 -- ============================================================================
@@ -251,13 +251,13 @@ local function restoreAll()
 end
 
 -- ============================================================================
--- 屏幕锁定监听器（核心功能）
+-- 屏幕锁定监听器（核心功能）- 修复版 v1.3.4
 -- ============================================================================
 
 -- 创建屏幕锁定/解锁事件监听器
 -- 使用全局变量 _G 存储，防止被垃圾回收
 -- 注意：只在真正锁屏（需要输入密码）时断网，屏幕节能熄屏不触发
--- 使用延迟判断机制，区分"单纯熄屏"和"熄屏+锁屏"
+-- 修复：处理 screensDidSleep 和 screensDidLock 同时触发的情况
 _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
     -- 详细的事件日志，用于调试
     local eventNames = {
@@ -273,6 +273,7 @@ _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
     local eventName = eventNames[event] or "UNKNOWN"
     log.i(string.format("=== SCREEN EVENT: %d (%s) ===", event, eventName))
     
+    -- 只处理屏幕相关事件，忽略系统睡眠事件
     if event == hs.caffeinate.watcher.screensDidSleep then
         -- 屏幕休眠事件（节能熄屏）
         log.i(">>> SCREEN SLEEP DETECTED <<<")
@@ -285,12 +286,11 @@ _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
             state.lockTimer = nil
         end
         
-        -- 不立即断网，等待 0.1 秒看是否会触发锁屏事件
-        -- 如果 0.1 秒内触发了锁屏事件，说明是"熄屏+锁屏"组合，不断网
-        -- 如果 0.1 秒内没有锁屏事件，说明是单纯熄屏，也不断网
-        log.i("Starting 0.1s timer to check for lock event...")
-        state.lockTimer = hs.timer.doAfter(0.1, function()
-            log.i("Timer expired - checking state...")
+        -- 设置定时器，0.5秒后重置标志
+        -- 如果在0.5秒内触发了 screensDidLock，标志仍然为 true，不会断网
+        log.i("Starting 0.5s timer to reset sleep flag...")
+        state.lockTimer = hs.timer.doAfter(0.5, function()
+            log.i("Timer expired - resetting sleep flag...")
             if state.screenDidSleep then
                 log.i(">>> CONFIRMED: Screen sleep only (No lock) - No Disconnect <<<")
                 hs.alert.show("Screen Sleep - No Disconnect")
@@ -302,10 +302,11 @@ _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
         -- 屏幕锁定事件（需要输入密码的锁屏）
         log.i(">>> LOCK DETECTED <<<")
         
-        -- 检查是否是从熄屏状态进入锁屏（0.1秒内）
+        -- 关键修复：检查 screenDidSleep 标志
+        -- 如果标志为 true，说明是屏幕熄灭后的自动锁屏，不断网
         if state.screenDidSleep then
-            -- 熄屏+锁屏组合，不断网
-            log.i(">>> LOCK after SLEEP (within 0.1s) - System auto-lock - No Disconnect <<<")
+            -- 熄屏+锁屏组合（系统自动锁屏），不断网
+            log.i(">>> LOCK after SLEEP (auto-lock) - No Disconnect <<<")
             hs.alert.show("Auto Lock - No Disconnect")
             
             -- 取消定时器
@@ -317,8 +318,8 @@ _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
             -- 重置状态
             state.screenDidSleep = false
         else
-            -- 单独的锁屏事件（Cmd+Ctrl+Q），执行断网
-            log.i(">>> DIRECT LOCK (Cmd+Ctrl+Q) - Disconnecting <<<")
+            -- 单独的锁屏事件（Cmd+Ctrl+Q 手动锁屏），执行断网
+            log.i(">>> DIRECT LOCK (Cmd+Ctrl+Q) - Manual Lock - Disconnecting <<<")
             
             -- 取消定时器
             if state.lockTimer then
@@ -368,15 +369,26 @@ _G.lockWatcher = hs.caffeinate.watcher.new(function(event)
         -- 延迟恢复网络，避免系统刚解锁时不稳定
         hs.alert.show("UNLOCK - Restoring...")
         state.unlockTimer = hs.timer.doAfter(RESTORE_DELAY_SEC, restoreAll)
+        
+    elseif event == hs.caffeinate.watcher.systemWillSleep then
+        -- 系统睡眠事件（整个系统进入睡眠，不是屏幕熄灭）
+        log.i(">>> SYSTEM WILL SLEEP (Ignore - not screen lock) <<<")
+        -- 不处理，这是系统睡眠，不是锁屏
+        
+    elseif event == hs.caffeinate.watcher.systemDidWake then
+        -- 系统唤醒事件
+        log.i(">>> SYSTEM DID WAKE (Ignore - not screen wake) <<<")
+        -- 不处理，这是系统唤醒，不是屏幕唤醒
+        
     else
         -- 其他事件
-        log.i(string.format(">>> OTHER EVENT: %d (%s) <<<", event, eventName))
+        log.i(string.format(">>> OTHER EVENT: %d (%s) - Ignored <<<", event, eventName))
     end
 end)
 
 log.i("Starting lock watcher...")
 _G.lockWatcher:start()
-log.i("Lock watcher started successfully (Smart detection: direct lock only)")
+log.i("Lock watcher started successfully (Fixed: handle simultaneous events)")
 
 -- ============================================================================
 -- F1 快捷键：开关 Clash Verge
@@ -481,24 +493,7 @@ _G.f2Hotkey = hs.hotkey.bind({}, "F2", function()
 end)
 
 -- ============================================================================
--- 配置文件自动重载
--- ============================================================================
-
--- 监听 ~/.hammerspoon/ 目录下的 .lua 文件变化
--- 文件修改后自动重新加载配置
-_G.configWatcher = hs.pathwatcher.new(os.getenv("HOME") .. "/.hammerspoon/", function(files)
-    for _, file in pairs(files) do
-        if file:sub(-4) == ".lua" then
-            log.i("Config file changed, reloading...")
-            hs.reload()
-            break
-        end
-    end
-end)
-_G.configWatcher:start()
-
--- ============================================================================
--- 推荐功能 1：智能窗口管理（F3 循环切换）
+-- F3 快捷键：循环切换窗口布局
 -- ============================================================================
 
 -- F3：循环切换窗口布局
@@ -559,7 +554,132 @@ end)
 log.i("Window management hotkey bound (F3 - cycle layouts)")
 
 -- ============================================================================
--- 推荐功能 2：剪贴板历史（Cmd+Shift+V）
+-- F4 快捷键：开关 Kiro（最小化模式）
+-- ============================================================================
+
+-- F4：开关 Kiro（最小化/恢复模式，不是 kill）
+_G.f4Hotkey = hs.hotkey.bind({}, "F4", function()
+    -- 防抖检查：如果正在处理，直接返回
+    if state.f4Locked then
+        return
+    end
+    
+    -- 锁定 700ms，防止重复触发
+    state.f4Locked = true
+    
+    -- 获取 Kiro 应用
+    local app = hs.application.get(KIRO_APP_NAME)
+    if app then
+        -- Kiro 正在运行
+        local wins = app:allWindows()
+        local allMinimized = true
+        
+        -- 检查是否所有窗口都已最小化
+        if wins and #wins > 0 then
+            for _, win in ipairs(wins) do
+                if not win:isMinimized() then
+                    allMinimized = false
+                    break
+                end
+            end
+        end
+        
+        if allMinimized then
+            -- 所有窗口都最小化 → 恢复并激活
+            app:activate(true)
+            if wins and #wins > 0 then
+                for _, win in ipairs(wins) do
+                    win:unminimize()
+                end
+                local mainWin = app:mainWindow() or wins[1]
+                if mainWin then mainWin:focus() end
+            end
+            hs.alert.show("Kiro ON")
+            log.i("Kiro restored")
+        else
+            -- 有窗口显示 → 全部最小化
+            if wins then
+                for _, win in ipairs(wins) do
+                    win:minimize()
+                end
+            end
+            hs.alert.show("Kiro OFF")
+            log.i("Kiro minimized")
+        end
+    else
+        -- Kiro 未运行 → 启动
+        hs.application.launchOrFocus(KIRO_APP_NAME)
+        hs.alert.show("Kiro ON")
+        log.i("Kiro launched")
+    end
+    
+    -- 700ms 后解锁，允许下次操作
+    hs.timer.doAfter(0.7, function()
+        state.f4Locked = false
+    end)
+end)
+
+-- ============================================================================
+-- F5 快捷键：刷新当前页面
+-- ============================================================================
+
+-- F5：刷新当前页面（模拟 Cmd+R）
+_G.f5Hotkey = hs.hotkey.bind({}, "F5", function()
+    -- 防抖检查：如果正在处理，直接返回
+    if state.f5Locked then
+        return
+    end
+    
+    -- 锁定 300ms，防止重复触发（刷新操作用较短的防抖时间）
+    state.f5Locked = true
+    
+    -- 模拟按下 Cmd+R
+    hs.eventtap.keyStroke({"cmd"}, "r")
+    hs.alert.show("⟳ Refresh")
+    log.i("Page refreshed (Cmd+R)")
+    
+    -- 300ms 后解锁，允许下次操作
+    hs.timer.doAfter(0.3, function()
+        state.f5Locked = false
+    end)
+end)
+
+-- ============================================================================
+-- F6 快捷键：开关终端
+-- ============================================================================
+
+-- F6：开关终端（与 F1 逻辑一致）
+_G.f6Hotkey = hs.hotkey.bind({}, "F6", function()
+    -- 防抖检查：如果正在处理，直接返回
+    if state.f6Locked then
+        return
+    end
+    
+    -- 锁定 700ms，防止重复触发
+    state.f6Locked = true
+    
+    -- 获取终端应用
+    local app = hs.application.get(TERMINAL_APP_NAME)
+    if app then
+        -- 应用正在运行 → 关闭
+        app:kill()
+        hs.alert.show("Terminal OFF")
+        log.i("Terminal killed")
+    else
+        -- 应用未运行 → 启动
+        hs.application.launchOrFocus(TERMINAL_APP_NAME)
+        hs.alert.show("Terminal ON")
+        log.i("Terminal launched")
+    end
+    
+    -- 700ms 后解锁，允许下次操作
+    hs.timer.doAfter(0.7, function()
+        state.f6Locked = false
+    end)
+end)
+
+-- ============================================================================
+-- F7 快捷键：剪贴板历史
 -- ============================================================================
 
 -- 监听剪贴板变化
@@ -657,100 +777,21 @@ end)
 log.i("Clipboard history enabled (F7 - toggle)")
 
 -- ============================================================================
--- 推荐功能 3：快速启动应用（F4-F6）
+-- 配置文件自动重载
 -- ============================================================================
 
--- F4：开关 Kiro（与 F1 逻辑一致）
-_G.f4Hotkey = hs.hotkey.bind({}, "F4", function()
-    -- 防抖检查：如果正在处理，直接返回
-    if state.f4Locked then
-        return
+-- 监听 ~/.hammerspoon/ 目录下的 .lua 文件变化
+-- 文件修改后自动重新加载配置
+_G.configWatcher = hs.pathwatcher.new(os.getenv("HOME") .. "/.hammerspoon/", function(files)
+    for _, file in pairs(files) do
+        if file:sub(-4) == ".lua" then
+            log.i("Config file changed, reloading...")
+            hs.reload()
+            break
+        end
     end
-    
-    -- 锁定 700ms，防止重复触发
-    state.f4Locked = true
-    
-    -- 获取 Kiro 应用
-    local app = hs.application.get(KIRO_APP_NAME)
-    if app then
-        -- 应用正在运行 → 关闭
-        app:kill()
-        hs.alert.show("Kiro OFF")
-        log.i("Kiro killed")
-    else
-        -- 应用未运行 → 启动
-        hs.application.launchOrFocus(KIRO_APP_NAME)
-        hs.alert.show("Kiro ON")
-        log.i("Kiro launched")
-    end
-    
-    -- 700ms 后解锁，允许下次操作
-    hs.timer.doAfter(0.7, function()
-        state.f4Locked = false
-    end)
 end)
-
--- F5：开关终端（与 F1 逻辑一致）
-_G.f5Hotkey = hs.hotkey.bind({}, "F5", function()
-    -- 防抖检查：如果正在处理，直接返回
-    if state.f5Locked then
-        return
-    end
-    
-    -- 锁定 700ms，防止重复触发
-    state.f5Locked = true
-    
-    -- 获取终端应用
-    local app = hs.application.get(TERMINAL_APP_NAME)
-    if app then
-        -- 应用正在运行 → 关闭
-        app:kill()
-        hs.alert.show("Terminal OFF")
-        log.i("Terminal killed")
-    else
-        -- 应用未运行 → 启动
-        hs.application.launchOrFocus(TERMINAL_APP_NAME)
-        hs.alert.show("Terminal ON")
-        log.i("Terminal launched")
-    end
-    
-    -- 700ms 后解锁，允许下次操作
-    hs.timer.doAfter(0.7, function()
-        state.f5Locked = false
-    end)
-end)
-
--- F6：开关自定义应用（与 F1 逻辑一致）
-_G.f6Hotkey = hs.hotkey.bind({}, "F6", function()
-    -- 防抖检查：如果正在处理，直接返回
-    if state.f6Locked then
-        return
-    end
-    
-    -- 锁定 700ms，防止重复触发
-    state.f6Locked = true
-    
-    -- 获取自定义应用
-    local app = hs.application.get(CUSTOM_APP_NAME)
-    if app then
-        -- 应用正在运行 → 关闭
-        app:kill()
-        hs.alert.show(CUSTOM_APP_NAME .. " OFF")
-        log.i(CUSTOM_APP_NAME .. " killed")
-    else
-        -- 应用未运行 → 启动
-        hs.application.launchOrFocus(CUSTOM_APP_NAME)
-        hs.alert.show(CUSTOM_APP_NAME .. " ON")
-        log.i(CUSTOM_APP_NAME .. " launched")
-    end
-    
-    -- 700ms 后解锁，允许下次操作
-    hs.timer.doAfter(0.7, function()
-        state.f6Locked = false
-    end)
-end)
-
-log.i("Quick launch hotkeys bound (F4-F6)")
+_G.configWatcher:start()
 
 -- ============================================================================
 -- 启动完成提示
@@ -758,7 +799,7 @@ log.i("Quick launch hotkeys bound (F4-F6)")
 
 log.i("LockNet ready: Wi-Fi(en1) + Ethernet, F1 Clash, F2 Chrome")
 log.i("Window management: F3 (cycle layouts)")
-log.i("Quick launch: F4 Kiro (toggle), F5 Terminal (toggle), F6 Custom (toggle)")
+log.i("Quick launch: F4 Kiro (minimize), F5 Refresh, F6 Terminal")
 log.i("Clipboard history: F7 (toggle)")
 log.i("Auto-reload enabled")
 log.i("All watchers stored in _G to prevent GC")

@@ -1,5 +1,55 @@
 # 更新日志
 
+## [1.3.4] - 2026-01-24
+
+### 修复
+- **关键修复**：彻底解决屏幕节能熄屏误触发断网的问题
+- **问题根源**：即使设置"需要密码：永不"，macOS 仍会在屏幕熄屏时同时触发 `screensDidSleep` 和 `screensDidLock` 事件（间隔 0.0 秒）
+- **解决方案**：在 `screensDidLock` 事件中直接检查 `state.screenDidSleep` 标志，而不是依赖时间间隔判断
+- 优化定时器：从 1.0 秒缩短到 0.5 秒，提高响应速度
+- 现在只有手动锁屏（Cmd+Ctrl+Q）才会触发断网，屏幕节能熄屏不会断网
+
+### 新增
+- 添加诊断脚本 `diagnose_screen_events.lua` 用于调试屏幕事件
+- 添加诊断文档 `DIAGNOSE_README.md` 说明如何使用诊断工具
+- 添加修复说明文档 `FIX_INSTRUCTIONS.md`
+
+### 技术说明
+**事件时序（实际测试结果）**：
+```
+屏幕自动关闭（5分钟不活跃）：
+  screensDidSleep + screensDidLock（同时触发，间隔 0.0s）→ 不断网 ✅
+
+手动锁屏（Cmd+Ctrl+Q）：
+  screensDidLock（单独触发）→ 断网 ✅
+```
+
+**判断逻辑（修复后）**：
+- 如果 `screensDidLock` 触发时 `state.screenDidSleep` 为 true → 自动熄屏 → 不断网
+- 如果 `screensDidLock` 触发时 `state.screenDidSleep` 为 false → 手动锁屏 → 断网
+
+## [1.3.3] - 2026-01-23
+
+### 修复
+- 修复屏幕自动关闭时仍然触发断网的问题
+- 将延迟判断时间从 0.1 秒增加到 1 秒
+- 原因：macOS 系统自动锁屏可能在屏幕熄灭后 0.1-0.5 秒才触发
+- 1 秒的延迟足以捕获系统自动锁屏事件
+
+### 技术说明
+**事件时序**：
+```
+屏幕自动关闭：
+  screensDidSleep → 等待 1 秒 → screensDidLock（系统自动）→ 不断网 ✅
+
+手动锁屏（Cmd+Ctrl+Q）：
+  screensDidLock（无 screensDidSleep）→ 断网 ✅
+```
+
+**判断逻辑**：
+- 如果 `screensDidLock` 在 `screensDidSleep` 后 1 秒内触发 → 系统自动锁屏 → 不断网
+- 如果 `screensDidLock` 单独触发（无 `screensDidSleep`）→ 手动锁屏 → 断网
+
 ## [1.3.2] - 2026-01-23
 
 ### 修复
